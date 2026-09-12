@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tarfile
 import zipfile
@@ -14,7 +15,11 @@ from kome.core.rice import Rice
 from kome.core.state import StateManager
 from kome.core.symlinker import Symlinker
 from kome.utils import logger
-from kome.utils.process import run_reload_script
+from kome.utils.process import is_process_running, run_reload_script
+
+# WM identifiers — used to detect environment mismatches before running reload.sh
+_TILING_WMS: frozenset[str] = frozenset({"hyprland", "niri", "sway", "wayfire", "river", "i3", "bspwm", "openbox"})
+_PLASMA_PROCESSES: frozenset[str] = frozenset({"plasmashell", "kwin_wayland", "kwin_x11"})
 
 
 class RiceManager:
@@ -110,7 +115,13 @@ class RiceManager:
         # Reload
         if not no_reload and rice.has_reload:
             logger.header("Reloading environment")
-            run_reload_script(rice.path)
+            if not _check_wm_compatibility(rice.path):
+                logger.warning(
+                    "Skipping reload.sh due to WM mismatch. "
+                    "Log out and back in to apply the rice safely."
+                )
+            else:
+                run_reload_script(rice.path)
         elif not rice.has_reload:
             logger.info("No reload.sh — you may need to restart processes manually.")
 
@@ -277,3 +288,42 @@ class RiceManager:
         shutil.rmtree(str(rice_path))
         logger.success(f"Removed rice '{name}'.")
         return True
+
+
+def _check_wm_compatibility(rice_path: Path) -> bool:
+    """Warn if reload.sh targets a different WM than what is currently running.
+    
+    Returns True if it's safe to proceed, False if the user should skip reload.
+    """
+    reload_script = rice_path / "reload.sh"
+    if not reload_script.is_file():
+        return True
+
+    content = reload_script.read_text(encoding="utf-8", errors="ignore").lower()
+
+    # Detect which WM the rice targets
+    rice_targets_tiling = any(wm in content for wm in _TILING_WMS)
+    rice_targets_plasma = "plasmashell" in content or "kwin" in content
+
+    # Detect the currently running session
+    plasma_running = any(is_process_running(p) for p in _PLASMA_PROCESSES)
+    current_wm = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+
+    if rice_targets_tiling and (plasma_running or "kde" in current_wm or "plasma" in current_wm):
+        logger.warning(
+            "⚠  This rice's reload.sh targets a tiling WM (hyprland/niri/sway/…) "
+            "but you are running KDE Plasma."
+        )
+        logger.warning(
+            "   Running it would restart/kill your current session and cause a grey screen."
+        )
+        return False
+
+    if rice_targets_plasma and not plasma_running:
+        logger.warning(
+            "⚠  This rice's reload.sh targets KDE Plasma "
+            "but Plasma does not appear to be running."
+        )
+        return False
+
+    return True
