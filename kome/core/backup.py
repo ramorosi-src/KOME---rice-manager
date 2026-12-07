@@ -1,31 +1,132 @@
-"""Backup management — tar.gz of ~/.config/ for safe rollback."""
+"""Surgical transactional baseline store & explicit manual snapshots."""
 
 from __future__ import annotations
 
+import shutil
 import tarfile
 from datetime import datetime
 from pathlib import Path
 
-from kome.config import BACKUPS_DIR, USER_CONFIG_DIR
+from kome.config import BACKUPS_DIR, BASELINE_DIR, RESCUED_DIR, USER_CONFIG_DIR
+from kome.core.state import BackupRecord
 from kome.utils import logger
 
-# Top-level ~/.config/ entries excluded from backup.
-# These contain Electron caches, browser profiles, or files with absolute
-# symlinks that cause tarfile's path-safety check to raise on restore,
-# which would abort the entire extraction and leave ~/.config/ inconsistent.
-_BACKUP_EXCLUDES: frozenset[str] = frozenset({
+# Top-level ~/.config/ entries excluded from manual snapshots (heavy caches/IPC sockets).
+_SNAPSHOT_EXCLUDES: frozenset[str] = frozenset({
     "Antigravity IDE",
     "BraveSoftware",
+    "chromium",
     "discord",
     "zen",
     "GitHub Desktop",
+    "google-chrome",
     "spotify",
     "torbrowser",
+    "Code",
+    "Slack",
 })
 
 
-class BackupManager:
-    """Creates and restores full backups of ~/.config/."""
+class BaselineStore:
+    """Stores and restores ONLY the exact paths touched by a rice transaction."""
+
+    def __init__(
+        self,
+        baseline_dir: Path | None = None,
+        rescued_dir: Path | None = None,
+    ) -> None:
+        self.baseline_dir = baseline_dir or BASELINE_DIR
+        self.rescued_dir = rescued_dir or RESCUED_DIR
+
+    def begin_transaction(self, rice_name: str) -> str:
+        """Allocate a unique transaction id and directory for pre-rice originals."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safe_name = rice_name.replace("/", "_")
+        tx_id = f"{timestamp}_{safe_name}"
+        (self.baseline_dir / tx_id).mkdir(parents=True, exist_ok=True)
+        return tx_id
+
+    def capture(self, tx_id: str, dest: Path, index: int) -> BackupRecord:
+        """Move an existing file or directory into the isolated baseline store."""
+        tx_dir = self.baseline_dir / tx_id
+        tx_dir.mkdir(parents=True, exist_ok=True)
+
+        slot_path = tx_dir / f"{index:03d}_{dest.name}"
+        shutil.move(str(dest), str(slot_path))
+        logger.warning(f"Backed up original: {dest} → {slot_path}")
+
+        return BackupRecord(
+            original=str(dest),
+            backup=str(slot_path),
+            existed=True,
+            kind="baseline",
+        )
+
+    @staticmethod
+    def record_nonexistent(dest: Path) -> BackupRecord:
+        """Record that dest did not exist before applying the rice."""
+        return BackupRecord(
+            original=str(dest),
+            backup="",
+            existed=False,
+            kind="none",
+        )
+
+    def rescue_modified_path(self, path: Path, label: str | None = None) -> Path:
+        """Move an externally overwritten path to rescued/ so restoration can proceed."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safe_label = (label or "external").replace("/", "_")
+        dest_dir = self.rescued_dir / f"{timestamp}_{safe_label}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        target = dest_dir / path.name
+        counter = 1
+        while target.exists() or target.is_symlink():
+            target = dest_dir / f"{path.name}.{counter}"
+            counter += 1
+
+        shutil.move(str(path), str(target))
+        return target
+
+    def restore_record(self, record: BackupRecord) -> bool:
+        """Restore a single BackupRecord back to its original path."""
+        orig = Path(record.original)
+
+        if not record.existed or not record.backup or record.kind == "none":
+            if orig.is_symlink():
+                orig.unlink()
+            return True
+
+        src = Path(record.backup)
+        if not src.exists() and not src.is_symlink():
+            logger.warning(f"Baseline entry missing, cannot restore: {src}")
+            return False
+
+        if orig.is_symlink():
+            orig.unlink()
+        elif orig.exists():
+            rescued = self.rescue_modified_path(orig, label="conflict")
+            logger.warning(
+                f"External file blocked restoration at '{orig}' (e.g. atomic save by app/DE). "
+                f"Rescued modified file to '{rescued}'."
+            )
+
+        orig.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(orig))
+        logger.info(f"Restored original: {orig}")
+        return True
+
+    def cleanup_transaction(self, tx_id: str | None) -> None:
+        """Remove an empty transaction directory after successful restore/rollback."""
+        if not tx_id:
+            return
+        tx_dir = self.baseline_dir / tx_id
+        if tx_dir.is_dir() and not any(tx_dir.iterdir()):
+            tx_dir.rmdir()
+
+
+class SnapshotManager:
+    """Creates and lists explicit manual .tar.gz snapshots (never auto-extracted on restore)."""
 
     def __init__(
         self,
@@ -35,112 +136,77 @@ class BackupManager:
         self.config_dir = config_dir or USER_CONFIG_DIR
         self.backups_dir = backups_dir or BACKUPS_DIR
 
-    def create_initial_backup(self) -> str | None:
-        """Create a .tar.gz of ~/.config/ if no backup exists yet. Returns path or None."""
+    def create_snapshot(self, label: str | None = None) -> Path | None:
+        """Create an explicit manual .tar.gz snapshot of ~/.config/."""
         self.backups_dir.mkdir(parents=True, exist_ok=True)
 
-        existing = list(self.backups_dir.glob("config_backup_*.tar.gz"))
-        if existing:
-            logger.info("Initial backup already exists — skipping.")
-            return str(existing[0])
-
         if not self.config_dir.is_dir():
-            logger.warning(f"{self.config_dir} does not exist — nothing to backup.")
+            logger.warning(f"{self.config_dir} does not exist — nothing to snapshot.")
             return None
 
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        backup_path = self.backups_dir / f"config_backup_{timestamp}.tar.gz"
+        suffix = f"_{label.strip().replace(' ', '_')}" if label else ""
+        snap_path = self.backups_dir / f"snapshot_{timestamp}{suffix}.tar.gz"
 
-        logger.info(f"Creating initial backup of {self.config_dir}…")
+        logger.info(f"Creating manual snapshot of {self.config_dir}…")
+        skipped_dirs: list[str] = []
+        skipped_special = 0
 
-        skipped: list[str] = []
+        config_root = self.config_dir.resolve()
+
+        def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            nonlocal skipped_special
+            if not (tarinfo.isreg() or tarinfo.isdir() or tarinfo.issym() or tarinfo.islnk()):
+                skipped_special += 1
+                return None
+            if tarinfo.issym():
+                # Skip symlinks that resolve outside config_root parent ($HOME)
+                link_target = Path(tarinfo.linkname)
+                if link_target.is_absolute():
+                    try:
+                        link_target.resolve().relative_to(config_root.parent)
+                    except ValueError:
+                        skipped_special += 1
+                        return None
+            return tarinfo
+
         try:
-            with tarfile.open(backup_path, "w:gz") as tar:
-                for item in self.config_dir.iterdir():
+            with tarfile.open(snap_path, "w:gz") as tar:
+                for item in sorted(self.config_dir.iterdir()):
                     if item.is_symlink():
                         continue  # Skip KOME-managed or broken symlinks
-                    if item.name in _BACKUP_EXCLUDES:
-                        skipped.append(item.name)
+                    if item.name in _SNAPSHOT_EXCLUDES:
+                        skipped_dirs.append(item.name)
                         continue
                     tar.add(
                         str(item),
                         arcname=item.relative_to(self.config_dir.parent),
+                        filter=_tar_filter,
                     )
 
-            if skipped:
+            if skipped_dirs:
                 logger.info(
-                    f"Excluded {len(skipped)} dir(s) from backup: {', '.join(skipped)}"
+                    f"Excluded {len(skipped_dirs)} cache/app dir(s): {', '.join(skipped_dirs)}"
                 )
+            if skipped_special:
+                logger.info(f"Skipped {skipped_special} socket/external-symlink entry(ies).")
 
-            size_mb = backup_path.stat().st_size / (1024 * 1024)
-            logger.success(f"Backup created: {backup_path} ({size_mb:.1f} MB)")
-            return str(backup_path)
+            size_mb = snap_path.stat().st_size / (1024 * 1024)
+            logger.success(f"Snapshot created: {snap_path} ({size_mb:.1f} MB)")
+            return snap_path
 
         except OSError as exc:
-            logger.error(f"Failed to create backup: {exc}")
+            logger.error(f"Failed to create snapshot: {exc}")
+            if snap_path.exists():
+                snap_path.unlink(missing_ok=True)
             return None
 
-    def restore_full_backup(self, backup_path: str | None = None) -> bool:
-        """Extract the full backup tarball entry-by-entry for resilience.
-
-        Skips individual entries that resolve outside the destination (e.g.
-        Electron app symlinks) instead of aborting the entire restore, which
-        would leave ~/.config/ in a broken, inconsistent state.
-        """
-        if backup_path:
-            tar_path = Path(backup_path)
-        else:
-            backups = sorted(self.backups_dir.glob("config_backup_*.tar.gz"))
-            if not backups:
-                logger.error("No backup found — cannot restore.")
-                return False
-            tar_path = backups[-1]
-
-        if not tar_path.is_file():
-            logger.error(f"Backup file not found: {tar_path}")
-            return False
-
-        logger.info(f"Restoring from: {tar_path}")
-
-        extract_dir = self.config_dir.parent
-        failed: list[str] = []
-        restored = 0
-
-        try:
-            with tarfile.open(tar_path, "r:gz") as tar:
-                for member in tar.getmembers():
-                    # Reject paths that escape the destination directory
-                    dest = (extract_dir / member.name).resolve()
-                    try:
-                        dest.relative_to(extract_dir.resolve())
-                    except ValueError:
-                        failed.append(member.name)
-                        continue
-
-                    try:
-                        tar.extract(member, path=str(extract_dir), set_attrs=True)
-                    except TypeError:
-                        tar.extract(member, path=str(extract_dir))
-                    except Exception as exc:
-                        failed.append(f"{member.name} ({exc})")
-                        continue
-
-                    restored += 1
-
-        except (tarfile.TarError, OSError) as exc:
-            logger.error(f"Restore failed: {exc}")
-            return False
-
-        logger.success(f"Full backup restored successfully. ({restored} entries)")
-
-        if failed:
-            logger.warning(
-                f"Skipped {len(failed)} entry(ies) with unsafe paths "
-                "(browser/app caches — expected):"
-            )
-            for name in failed[:10]:
-                logger.info(f"  ↳ {name}")
-            if len(failed) > 10:
-                logger.info(f"  … and {len(failed) - 10} more.")
-
-        return True
+    def list_snapshots(self) -> list[Path]:
+        """Return all snapshot/archive files sorted newest-first."""
+        if not self.backups_dir.is_dir():
+            return []
+        return sorted(
+            self.backups_dir.glob("*.tar.gz"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )

@@ -1,4 +1,4 @@
-"""KOME CLI — exposes list, apply, restore, status, add, remove."""
+"""KOME CLI — exposes list, apply, restore, status, snapshot, add, remove."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _cmd_list(manager: RiceManager, _args: argparse.Namespace) -> int:
     logger.header("Available rices")
 
     for rice in rices:
-        missing = rice.get_missing_deps()
+        missing = rice.get_missing_deps(user_config_dir=manager.config_dir)
         card = logger.rice_card(
             rice.name,
             is_active=(rice.name == active),
@@ -41,12 +41,18 @@ def _cmd_list(manager: RiceManager, _args: argparse.Namespace) -> int:
 
 
 def _cmd_apply(manager: RiceManager, args: argparse.Namespace) -> int:
-    ok = manager.apply(args.name, force=args.force, no_reload=args.no_reload)
+    ok = manager.apply(
+        args.name,
+        force=args.force,
+        no_reload=args.no_reload,
+        include_shared=args.include_shared,
+        dry_run=args.dry_run,
+    )
     return 0 if ok else 1
 
 
-def _cmd_restore(manager: RiceManager, _args: argparse.Namespace) -> int:
-    return 0 if manager.restore() else 1
+def _cmd_restore(manager: RiceManager, args: argparse.Namespace) -> int:
+    return 0 if manager.restore(dry_run=args.dry_run) else 1
 
 
 def _cmd_status(manager: RiceManager, _args: argparse.Namespace) -> int:
@@ -57,24 +63,55 @@ def _cmd_status(manager: RiceManager, _args: argparse.Namespace) -> int:
     if status["active_rice"]:
         logger.info(f"Active rice: {logger.accent(status['active_rice'])}")
         logger.info(f"Applied at:  {status['applied_at']}")
+        if status["tx_id"]:
+            logger.info(f"Transaction: {logger.dim(status['tx_id'])}")
         logger.info(f"Symlinks:    {status['symlinks_total']}")
 
         valid = status["valid"]
         broken = status["broken"]
+        replaced = status["replaced"]
 
         if valid:
             logger.success(f"{len(valid)} symlink(s) OK")
+        if replaced:
+            logger.warning(
+                f"{len(replaced)} link(s) replaced externally by a real file "
+                "(e.g. atomic save by KDE/app — `kome restore` will rescue & restore safely):"
+            )
+            for r in replaced:
+                logger.warning(f"  → {r}")
         if broken:
-            logger.error(f"{len(broken)} broken symlink(s):")
+            logger.error(f"{len(broken)} broken/missing symlink(s):")
             for b in broken:
                 logger.error(f"  → {b}")
+
+        if status["excluded_entries"]:
+            logger.info(
+                "Protected shared DE entries (skipped): "
+                + ", ".join(status["excluded_entries"])
+            )
     else:
         logger.info("No rice is currently active.")
 
-    if status["first_run_backup"]:
-        logger.info(f"Initial backup: {logger.dim(status['first_run_backup'])}")
-
+    logger.info(f"Manual snapshots: {status['snapshots_count']}")
     return 0
+
+
+def _cmd_snapshot(manager: RiceManager, args: argparse.Namespace) -> int:
+    action = getattr(args, "snapshot_action", None) or "create"
+    if action == "list":
+        snaps = manager.list_snapshots()
+        logger.header("Manual Snapshots")
+        if not snaps:
+            logger.info("No manual snapshots found. Create one with `kome snapshot create`.")
+            return 0
+        for snap in snaps:
+            size_mb = snap.stat().st_size / (1024 * 1024)
+            logger.info(f"{snap.name}  ({size_mb:.1f} MB)")
+        return 0
+
+    label = getattr(args, "label", None)
+    return 0 if manager.create_snapshot(label=label) else 1
 
 
 def _cmd_add(manager: RiceManager, args: argparse.Namespace) -> int:
@@ -111,9 +148,34 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-reload", action="store_true",
         help="Don't run reload.sh after applying",
     )
+    apply_p.add_argument(
+        "--include-shared", action="store_true",
+        help="Also link shared DE/KDE/GTK files when applying a tiling WM rice",
+    )
+    apply_p.add_argument(
+        "--dry-run", "-n", action="store_true",
+        help="Preview changes and protections without modifying any files",
+    )
 
-    sub.add_parser("restore", help="Restore original configuration from backup")
+    restore_p = sub.add_parser(
+        "restore", help="Revert managed rice links and restore originals"
+    )
+    restore_p.add_argument(
+        "--dry-run", "-n", action="store_true",
+        help="Preview restore actions without modifying any files",
+    )
+
     sub.add_parser("status", help="Show current rice status and symlink integrity")
+
+    snap_p = sub.add_parser(
+        "snapshot", help="Create or list manual ~/.config/ backup snapshots"
+    )
+    snap_sub = snap_p.add_subparsers(dest="snapshot_action", metavar="action")
+    snap_create = snap_sub.add_parser("create", help="Create a manual .tar.gz snapshot")
+    snap_create.add_argument(
+        "--label", "-l", default=None, help="Optional label for the snapshot filename"
+    )
+    snap_sub.add_parser("list", help="List existing manual snapshots")
 
     add_p = sub.add_parser("add", help="Import a rice from a directory or archive")
     add_p.add_argument("path", help="Path to a rice directory or archive file")
@@ -141,6 +203,7 @@ def main(argv: list[str] | None = None) -> None:
         "apply": _cmd_apply, "switch": _cmd_apply,
         "restore": _cmd_restore,
         "status": _cmd_status,
+        "snapshot": _cmd_snapshot,
         "add": _cmd_add,
         "remove": _cmd_remove, "rm": _cmd_remove,
     }

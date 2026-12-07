@@ -12,8 +12,11 @@ from kome.config import (
     RICE_MAPPING_FILE,
     RICE_PREVIEW_FILE,
     RICE_RELOAD_SCRIPT,
+    SHARED_DE_CONFIGS,
+    TILING_WMS,
+    USER_CONFIG_DIR,
 )
-from kome.utils.deps import check_dependencies, parse_deps_file
+from kome.utils.deps import DependencyIssue, diagnose_dependencies, parse_deps_file
 
 
 @dataclass
@@ -87,12 +90,43 @@ class Rice:
             return []
         return sorted(self.config_path.iterdir())
 
-    def get_missing_deps(self) -> list[str]:
-        """Return dependencies not installed on the system."""
-        if not self.dependencies:
-            return []
-        _, missing = check_dependencies(self.dependencies)
-        return missing
+    def get_dependency_issues(
+        self, user_config_dir: Path | None = None
+    ) -> list[DependencyIssue]:
+        """Return detailed missing dependency/component issues (explicit + implicit)."""
+        return diagnose_dependencies(
+            self.path,
+            self.dependencies,
+            user_config_dir=user_config_dir or USER_CONFIG_DIR,
+        )
+
+    def get_missing_deps(self, user_config_dir: Path | None = None) -> list[str]:
+        """Return names of dependencies not installed or missing runtime components."""
+        return [issue.binary for issue in self.get_dependency_issues(user_config_dir)]
+
+    def detect_target_wms(self) -> set[str]:
+        """Detect which tiling window managers/compositors this rice configures."""
+        detected: set[str] = set()
+        for entry in self.get_config_entries():
+            name = entry.name.lower()
+            if name in TILING_WMS:
+                detected.add("hyprland" if name == "hypr" else name)
+
+        reload_script = self.path / RICE_RELOAD_SCRIPT
+        if reload_script.is_file():
+            content = reload_script.read_text(encoding="utf-8", errors="ignore").lower()
+            for wm in TILING_WMS:
+                if wm in content:
+                    detected.add("hyprland" if wm == "hypr" else wm)
+        return detected
+
+    def get_shared_de_entries(self) -> list[str]:
+        """Return .config/ entry names that overlap with full DE/KDE/GTK settings."""
+        return [
+            entry.name
+            for entry in self.get_config_entries()
+            if entry.name in SHARED_DE_CONFIGS
+        ]
 
     def validate(self) -> list[str]:
         """Validate structure, return list of warnings (empty = valid)."""

@@ -41,13 +41,16 @@ Instead of copying and overwriting your dotfiles — risking data loss and leavi
 ## Features
 
 - **🔗 Symlink-based** — No files are copied or destroyed
-- **💾 Automatic backup** — Your original `~/.config/` is archived on first run
-- **🔄 Hot reload** — Each rice can include a `reload.sh` to restart WM, bars, etc.
-- **📦 Dependency checking** — Warns you about missing programs before applying
+- **🩹 Surgical transactional baseline** — Only the exact entries a rice touches are backed up and restored (unrelated `~/.config/` files like audio or browser configs are never overwritten)
+- **🛡️ Atomic-save rescue** — If a desktop environment (like KDE `KConfig`) replaces a symlink with a real file, KOME rescues it to `rescued/` and cleanly restores your original
+- **🧱 DE / WM isolation** — Automatically protects shared KDE/GTK configs when testing tiling WM rices (`niri`, `hyprland`, `sway`) unless `--include-shared` is passed
+- **🔍 Smart dependency diagnostics** — Checks `deps.txt` and startup commands (`config.kdl`, `hyprland.conf`, `reload.sh`) and tells you what is missing and how to fix it
+- **🧪 Dry-run preview** — Simulate `apply` and `restore` with `--dry-run` before touching disk
+- **🔄 Hot reload** — Each rice can include a `reload.sh` to restart WM, bars, etc. (with session compatibility checks)
 - **🗺️ Extra mappings** — Support files outside `~/.config/` (`.Xresources`, `.bashrc`, etc.)
 - **📁 Archive import** — Add rices from `.zip` or `.tar.gz` files
-- **🛡️ Conflict safety** — Existing files are renamed to `.bak`, never deleted
-- **📊 Status & integrity** — Verify your symlinks haven't been broken
+- **📸 Manual snapshots** — Create standalone `.tar.gz` backups on demand with `kome snapshot`
+- **📊 Status & integrity** — Verify your symlinks haven't been broken or replaced
 
 ## Installation
 
@@ -172,8 +175,9 @@ kome restore
 |---|---|
 | `kome list` | List all available rices |
 | `kome apply <name>` | Apply a rice (creates symlinks + runs reload) |
-| `kome restore` | Restore original config from backup |
+| `kome restore` | Revert active rice symlinks and restore only managed originals |
 | `kome status` | Show active rice and symlink integrity |
+| `kome snapshot [create\|list]` | Create or list manual `.tar.gz` backups of `~/.config/` |
 | `kome add <path>` | Import a rice from directory or archive |
 | `kome remove <name>` | Remove a rice from the library |
 
@@ -183,6 +187,8 @@ kome restore
 |---|---|---|
 | `--force`, `-f` | `apply` | Skip dependency checks, reapply even if active |
 | `--no-reload` | `apply` | Don't run `reload.sh` after applying |
+| `--include-shared` | `apply` | Also link shared DE/KDE/GTK files when applying a tiling WM rice |
+| `--dry-run`, `-n` | `apply`, `restore` | Preview every action and protection without modifying files |
 
 ### Aliases
 
@@ -266,13 +272,13 @@ hyprctl reload
 
 When you run `kome apply`, KOME:
 
-1. **Backs up** your `~/.config/` to a `.tar.gz` (first time only)
-2. **Checks dependencies** from `deps.txt`
-3. **Removes** symlinks from the previous rice
-4. **Backs up** conflicting files to `.bak`
-5. **Creates** new symlinks pointing to the rice
+1. **Checks dependencies** from `deps.txt` and startup configs (`config.kdl`, `hyprland.conf`, `reload.sh`), printing actionable hints if anything is missing
+2. **Protects shared DE configs** (`kdeglobals`, `dolphinrc`, `konsolerc`, `gtk-*`, etc.) if you apply a tiling WM rice on a KDE Plasma system (unless `--include-shared` is set)
+3. **Reverts any active rice** cleanly back to your baseline
+4. **Moves conflicting originals** (only for entries the rice touches) into `~/.local/share/kome/baseline/<tx_id>/`
+5. **Creates** new symlinks atomically (with automatic rollback if any link fails)
 6. **Records** everything in `state.json`
-7. **Runs** `reload.sh` to restart your environment
+7. **Runs** `reload.sh` to restart your environment (if compatible with the active session)
 
 ## File Locations
 
@@ -281,7 +287,9 @@ KOME follows the [XDG Base Directory Specification](https://specifications.freed
 | Path | Purpose |
 |---|---|
 | `~/.local/share/kome/rices/` | Rice storage |
-| `~/.local/share/kome/backups/` | Full config backups |
+| `~/.local/share/kome/baseline/` | Surgical per-transaction originals |
+| `~/.local/share/kome/rescued/` | Copies of symlinks overwritten externally (e.g. `KConfig`) |
+| `~/.local/share/kome/backups/` | Manual snapshots (`kome snapshot`) |
 | `~/.local/state/kome/state.json` | Active state tracking |
 
 ## Development
