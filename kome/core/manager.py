@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
@@ -11,15 +12,18 @@ from pathlib import Path
 from kome.config import (
     BACKUPS_DIR,
     BASELINE_DIR,
+    GUARDED_CONFIG_FILES,
+    GUARDED_DATA_DIRS,
     RESCUED_DIR,
     RICES_DIR,
     TILING_WMS,
     USER_CONFIG_DIR,
+    XDG_DATA_HOME,
     ensure_dirs,
 )
 from kome.core.backup import BaselineStore, SnapshotManager
 from kome.core.rice import Rice
-from kome.core.state import StateManager
+from kome.core.state import GuardedRecord, StateManager, SymlinkRecord
 from kome.core.symlinker import Symlinker
 from kome.utils import logger
 from kome.utils.process import is_process_running, run_reload_script
@@ -39,15 +43,25 @@ class RiceManager:
         baseline_dir: Path | None = None,
         rescued_dir: Path | None = None,
         backups_dir: Path | None = None,
+        data_home: Path | None = None,
     ) -> None:
         if all(
             p is None
-            for p in (rices_dir, config_dir, state_file, baseline_dir, rescued_dir, backups_dir)
+            for p in (
+                rices_dir,
+                config_dir,
+                state_file,
+                baseline_dir,
+                rescued_dir,
+                backups_dir,
+                data_home,
+            )
         ):
             ensure_dirs()
 
         self.rices_dir = rices_dir or RICES_DIR
         self.config_dir = config_dir or USER_CONFIG_DIR
+        self.data_home = data_home or XDG_DATA_HOME
         self.state_mgr = StateManager(state_file)
         self.baseline_store = BaselineStore(
             baseline_dir=baseline_dir or BASELINE_DIR,
@@ -78,6 +92,17 @@ class RiceManager:
                 logger.warning(f"Skipping '{entry.name}': {exc}")
 
         return rices
+
+    def _guarded_candidates(self, symlink_records: list[SymlinkRecord]) -> list[Path]:
+        """Return Plasma theme paths not already symlinked by the rice."""
+        linked_targets = {Path(s.link).resolve() for s in symlink_records}
+        candidates = [
+            self.config_dir / fname
+            for fname in GUARDED_CONFIG_FILES
+            if (self.config_dir / fname).resolve() not in linked_targets
+        ]
+        candidates.extend(self.data_home / dname for dname in GUARDED_DATA_DIRS)
+        return candidates
 
     def apply(
         self,
@@ -197,7 +222,7 @@ class RiceManager:
             return False
 
         # 3. Revert active rice back to clean user baseline before applying new rice
-        if state.active_rice and (state.symlinks or state.backup_files):
+        if state.active_rice and (state.symlinks or state.backup_files or state.guarded_files):
             header_title = (
                 f"[dry-run] Would revert active rice: {state.active_rice}"
                 if dry_run
@@ -205,6 +230,16 @@ class RiceManager:
             )
             logger.header(header_title)
             self.symlinker.unlink_current(state, dry_run=dry_run)
+            if state.guarded_files:
+                reverted = self.baseline_store.restore_guarded(
+                    state.guarded_files, dry_run=dry_run
+                )
+                if reverted and not dry_run:
+                    logger.success(
+                        f"Reverted {len(reverted)} externally modified DE theme path(s)."
+                    )
+                if not dry_run:
+                    self.baseline_store.cleanup_transaction(state.tx_id)
             if not dry_run:
                 self.state_mgr.clear()
 
@@ -229,7 +264,16 @@ class RiceManager:
         if not symlink_records:
             logger.warning("No symlinks were created — the rice might be empty.")
 
+        guarded_candidates: list[Path] = []
+        if target_wms and has_plasma:
+            guarded_candidates = self._guarded_candidates(symlink_records)
+
         if dry_run:
+            if guarded_candidates:
+                logger.info(
+                    f"[dry-run] Would guard {len(guarded_candidates)} Plasma theme path(s) "
+                    "against runtime color overrides (auto-reverted on restore)."
+                )
             if not no_reload and rice.has_reload:
                 if _check_wm_compatibility(rice.path, self.config_dir):
                     logger.info("[dry-run] Would run reload.sh after applying.")
@@ -242,13 +286,21 @@ class RiceManager:
             )
             return True
 
-        # 5. Persist state
+        # 5. Snapshot guarded Plasma theme paths against runtime overrides & persist state
+        tx_id = self.symlinker.last_tx_id
+        guarded_records: list[GuardedRecord] = []
+        if guarded_candidates:
+            if not tx_id:
+                tx_id = self.baseline_store.begin_transaction(name)
+            guarded_records = self.baseline_store.snapshot_guarded(tx_id, guarded_candidates)
+
         self.state_mgr.register_apply(
             name,
             symlink_records,
             backup_records,
-            tx_id=self.symlinker.last_tx_id,
+            tx_id=tx_id,
             excluded_entries=sorted(excluded_entries),
+            guarded_files=guarded_records,
         )
 
         # 6. Reload
@@ -279,6 +331,11 @@ class RiceManager:
             logger.info(
                 f"{len(excluded_entries)} shared DE/KDE entry(ies) stayed protected."
             )
+        if guarded_records:
+            logger.info(
+                f"{len(guarded_records)} Plasma theme path(s) guarded against runtime "
+                "color overrides (auto-reverted on `kome restore`)."
+            )
 
         return True
 
@@ -286,7 +343,12 @@ class RiceManager:
         """Remove active rice symlinks and restore ONLY the managed originals."""
         state = self.state_mgr.load()
 
-        if not state.active_rice and not state.symlinks and not state.backup_files:
+        if (
+            not state.active_rice
+            and not state.symlinks
+            and not state.backup_files
+            and not state.guarded_files
+        ):
             logger.info(
                 "Nothing to restore — no rice is currently active. "
                 "Your configuration is already in its original state."
@@ -301,6 +363,19 @@ class RiceManager:
         logger.header(header)
 
         self.symlinker.unlink_current(state, dry_run=dry_run)
+
+        if state.guarded_files:
+            reverted = self.baseline_store.restore_guarded(
+                state.guarded_files, dry_run=dry_run
+            )
+            if not dry_run:
+                self.baseline_store.cleanup_transaction(state.tx_id)
+                if reverted:
+                    logger.success(
+                        f"Reverted {len(reverted)} externally modified DE theme path(s)."
+                    )
+                if any(p.name == "kdeglobals" for p in reverted):
+                    _refresh_plasma_colorscheme(self.config_dir / "kdeglobals")
 
         if dry_run:
             logger.success("[dry-run] Dry-run complete. No files were modified.")
@@ -326,6 +401,7 @@ class RiceManager:
             "broken": [],
             "replaced": [],
             "excluded_entries": state.excluded_entries,
+            "guarded_count": len(state.guarded_files),
             "snapshots_count": len(self.snapshot_mgr.list_snapshots()),
         }
 
@@ -497,6 +573,35 @@ def _is_plasma_environment(config_dir: Path | None = None) -> tuple[bool, str]:
         return True, "KDE Plasma configuration exists in ~/.config/"
 
     return False, ""
+
+
+def _refresh_plasma_colorscheme(kdeglobals_path: Path) -> None:
+    """Re-apply the restored ColorScheme if Plasma is currently running."""
+    if not any(is_process_running(p) for p in _PLASMA_PROCESSES):
+        return
+    if not kdeglobals_path.is_file() or not shutil.which("plasma-apply-colorscheme"):
+        return
+
+    scheme = ""
+    for line in kdeglobals_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("ColorScheme="):
+            scheme = line.split("=", 1)[1].strip()
+            break
+
+    if not scheme:
+        return
+
+    try:
+        res = subprocess.run(
+            ["plasma-apply-colorscheme", scheme],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0:
+            logger.success(f"Refreshed live Plasma color scheme: {scheme}")
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _check_wm_compatibility(rice_path: Path, config_dir: Path | None = None) -> bool:

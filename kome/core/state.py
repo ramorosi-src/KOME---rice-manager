@@ -29,6 +29,17 @@ class BackupRecord:
 
 
 @dataclass
+class GuardedRecord:
+    """Snapshot of a non-symlinked DE path guarded against runtime mutations."""
+
+    original: str
+    snapshot: str = ""
+    existed: bool = True
+    is_dir: bool = False
+    fingerprint: str = ""
+
+
+@dataclass
 class KomeState:
     """Full application state, serialised directly to/from JSON."""
 
@@ -38,6 +49,7 @@ class KomeState:
     symlinks: list[SymlinkRecord] = field(default_factory=list)
     backup_files: list[BackupRecord] = field(default_factory=list)
     excluded_entries: list[str] = field(default_factory=list)
+    guarded_files: list[GuardedRecord] = field(default_factory=list)
 
 
 class StateManager:
@@ -62,6 +74,12 @@ class StateManager:
             for b in raw.get("backup_files", [])
         ]
 
+        allowed_guarded_keys = {"original", "snapshot", "existed", "is_dir", "fingerprint"}
+        guarded = [
+            GuardedRecord(**{k: v for k, v in g.items() if k in allowed_guarded_keys})
+            for g in raw.get("guarded_files", [])
+        ]
+
         return KomeState(
             active_rice=raw.get("active_rice"),
             applied_at=raw.get("applied_at"),
@@ -69,6 +87,7 @@ class StateManager:
             symlinks=[SymlinkRecord(**s) for s in raw.get("symlinks", [])],
             backup_files=backups,
             excluded_entries=list(raw.get("excluded_entries", [])),
+            guarded_files=guarded,
         )
 
     def save(self, state: KomeState) -> None:
@@ -94,6 +113,7 @@ class StateManager:
         *,
         tx_id: str | None = None,
         excluded_entries: list[str] | None = None,
+        guarded_files: list[GuardedRecord] | None = None,
     ) -> None:
         """Record a new rice application."""
         state = self.load()
@@ -103,6 +123,7 @@ class StateManager:
         state.symlinks = symlinks
         state.backup_files = backups
         state.excluded_entries = list(excluded_entries or [])
+        state.guarded_files = list(guarded_files or [])
         self.save(state)
 
     def clear(self) -> None:

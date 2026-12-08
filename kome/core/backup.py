@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import shutil
 import tarfile
 from datetime import datetime
 from pathlib import Path
 
 from kome.config import BACKUPS_DIR, BASELINE_DIR, RESCUED_DIR, USER_CONFIG_DIR
-from kome.core.state import BackupRecord
+from kome.core.state import BackupRecord, GuardedRecord
 from kome.utils import logger
 
 # Top-level ~/.config/ entries excluded from manual snapshots (heavy caches/IPC sockets).
@@ -27,8 +29,40 @@ _SNAPSHOT_EXCLUDES: frozenset[str] = frozenset({
 })
 
 
+def _compute_fingerprint(path: Path) -> str:
+    """Compute a deterministic hash for a file, symlink, or directory tree."""
+    if not path.exists() and not path.is_symlink():
+        return ""
+
+    h = hashlib.sha256()
+    if path.is_symlink():
+        h.update(b"symlink:")
+        h.update(os.readlink(path).encode("utf-8", errors="surrogateescape"))
+        return h.hexdigest()
+
+    if path.is_file():
+        h.update(b"file:")
+        h.update(path.read_bytes())
+        return h.hexdigest()
+
+    if path.is_dir():
+        h.update(b"dir:")
+        for entry in sorted(path.rglob("*")):
+            rel = entry.relative_to(path).as_posix().encode("utf-8", errors="surrogateescape")
+            h.update(b"\0" + rel + b":")
+            if entry.is_symlink():
+                h.update(b"L:" + os.readlink(entry).encode("utf-8", errors="surrogateescape"))
+            elif entry.is_dir():
+                h.update(b"D")
+            elif entry.is_file():
+                h.update(b"F:" + hashlib.sha256(entry.read_bytes()).digest())
+        return h.hexdigest()
+
+    return ""
+
+
 class BaselineStore:
-    """Stores and restores ONLY the exact paths touched by a rice transaction."""
+    """Stores and restores ONLY the exact paths touched or guarded by a rice transaction."""
 
     def __init__(
         self,
@@ -71,6 +105,108 @@ class BaselineStore:
             existed=False,
             kind="none",
         )
+
+    def snapshot_guarded(self, tx_id: str, paths: list[Path]) -> list[GuardedRecord]:
+        """Copy non-symlinked paths into baseline/guarded/ without moving the originals."""
+        guarded_dir = self.baseline_dir / tx_id / "guarded"
+        guarded_dir.mkdir(parents=True, exist_ok=True)
+
+        records: list[GuardedRecord] = []
+        for idx, path in enumerate(paths):
+            if not path.exists() and not path.is_symlink():
+                records.append(
+                    GuardedRecord(
+                        original=str(path),
+                        snapshot="",
+                        existed=False,
+                        is_dir=False,
+                        fingerprint="",
+                    )
+                )
+                continue
+
+            if path.is_symlink():
+                continue
+
+            fp = _compute_fingerprint(path)
+            dest = guarded_dir / f"{idx:03d}_{path.name}"
+            is_dir = path.is_dir()
+            if is_dir:
+                shutil.copytree(str(path), str(dest), symlinks=True)
+            else:
+                shutil.copy2(str(path), str(dest))
+
+            records.append(
+                GuardedRecord(
+                    original=str(path),
+                    snapshot=str(dest),
+                    existed=True,
+                    is_dir=is_dir,
+                    fingerprint=fp,
+                )
+            )
+
+        return records
+
+    def restore_guarded(
+        self, records: list[GuardedRecord], *, dry_run: bool = False
+    ) -> list[Path]:
+        """Revert only guarded paths that were modified externally during the session."""
+        reverted: list[Path] = []
+        guarded_dirs: set[Path] = set()
+
+        for rec in records:
+            orig = Path(rec.original)
+            if rec.snapshot:
+                guarded_dirs.add(Path(rec.snapshot).parent)
+
+            current_fp = _compute_fingerprint(orig)
+            if current_fp == rec.fingerprint:
+                if not dry_run and rec.snapshot:
+                    snap = Path(rec.snapshot)
+                    if snap.is_dir() and not snap.is_symlink():
+                        shutil.rmtree(str(snap))
+                    elif snap.exists() or snap.is_symlink():
+                        snap.unlink()
+                continue
+
+            if dry_run:
+                logger.info(
+                    f"[dry-run] Guarded DE config changed externally — would revert: {orig}"
+                )
+                reverted.append(orig)
+                continue
+
+            if not rec.existed:
+                if orig.is_dir() and not orig.is_symlink():
+                    shutil.rmtree(str(orig))
+                elif orig.exists() or orig.is_symlink():
+                    orig.unlink()
+                logger.info(f"Removed runtime-created DE path: {orig}")
+                reverted.append(orig)
+                continue
+
+            snap = Path(rec.snapshot)
+            if not snap.exists() and not snap.is_symlink():
+                logger.warning(f"Guarded snapshot missing, cannot revert: {snap}")
+                continue
+
+            if orig.is_dir() and not orig.is_symlink():
+                shutil.rmtree(str(orig))
+            elif orig.exists() or orig.is_symlink():
+                orig.unlink()
+
+            orig.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(snap), str(orig))
+            logger.info(f"Reverted external runtime change: {orig}")
+            reverted.append(orig)
+
+        if not dry_run:
+            for gdir in guarded_dirs:
+                if gdir.is_dir() and not any(gdir.iterdir()):
+                    gdir.rmdir()
+
+        return reverted
 
     def rescue_modified_path(self, path: Path, label: str | None = None) -> Path:
         """Move an externally overwritten path to rescued/ so restoration can proceed."""
@@ -117,10 +253,13 @@ class BaselineStore:
         return True
 
     def cleanup_transaction(self, tx_id: str | None) -> None:
-        """Remove an empty transaction directory after successful restore/rollback."""
+        """Remove empty guarded/ and transaction directories after restore/rollback."""
         if not tx_id:
             return
         tx_dir = self.baseline_dir / tx_id
+        guarded_dir = tx_dir / "guarded"
+        if guarded_dir.is_dir() and not any(guarded_dir.iterdir()):
+            guarded_dir.rmdir()
         if tx_dir.is_dir() and not any(tx_dir.iterdir()):
             tx_dir.rmdir()
 
@@ -160,7 +299,6 @@ class SnapshotManager:
                 skipped_special += 1
                 return None
             if tarinfo.issym():
-                # Skip symlinks that resolve outside config_root parent ($HOME)
                 link_target = Path(tarinfo.linkname)
                 if link_target.is_absolute():
                     try:

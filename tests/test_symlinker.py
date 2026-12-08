@@ -42,6 +42,9 @@ def workspace(tmp_path: Path):
     rescued_dir = tmp_path / "rescued"
     rescued_dir.mkdir()
 
+    data_home = tmp_path / ".local" / "share"
+    data_home.mkdir(parents=True)
+
     state_file = tmp_path / "state.json"
 
     return {
@@ -51,6 +54,7 @@ def workspace(tmp_path: Path):
         "backups_dir": backups_dir,
         "baseline_dir": baseline_dir,
         "rescued_dir": rescued_dir,
+        "data_home": data_home,
         "state_file": state_file,
     }
 
@@ -63,6 +67,7 @@ def _make_manager(workspace) -> RiceManager:
         baseline_dir=workspace["baseline_dir"],
         rescued_dir=workspace["rescued_dir"],
         backups_dir=workspace["backups_dir"],
+        data_home=workspace["data_home"],
     )
 
 
@@ -520,4 +525,61 @@ class TestRiceManagerSafety:
         assert not (cfg / "kitty").is_symlink()
         assert (cfg / "kitty" / "kitty.conf").read_text() == "original\n"
         assert not workspace["state_file"].exists()
+        assert list(workspace["baseline_dir"].iterdir()) == []
+
+    def test_guarded_runtime_snapshot_reverts_external_color_changes(self, workspace):
+        """External runtime theme mutations (e.g. Caelestia MaterialYou) revert on restore."""
+        cfg = workspace["config_dir"]
+        data = workspace["data_home"]
+        (cfg / "plasmashellrc").write_text("[Plasma]\npanel=1\n")
+        (cfg / "kdeglobals").write_text("[General]\nColorScheme=Nordic\n")
+        (cfg / "konsolerc").write_text("[General]\nConfigVersion=1\n")
+
+        (data / "konsole").mkdir()
+        (data / "color-schemes").mkdir()
+        (data / "color-schemes" / "Nordic.colors").write_text("[General]\nName=Nordic\n")
+
+        rice = workspace["rices_dir"] / "caelestia-rice"
+        (rice / ".config" / "niri").mkdir(parents=True)
+        (rice / ".config" / "niri" / "config.kdl").write_text("// niri\n")
+
+        mgr = _make_manager(workspace)
+        assert mgr.apply("caelestia-rice", no_reload=True)
+        assert mgr.status()["guarded_count"] == 4
+
+        # Simulate Caelestia's runtime theming scripts mutating Plasma & Konsole
+        (cfg / "kdeglobals").write_text("[General]\nColorScheme=MaterialYouDark\n")
+        (cfg / "konsolerc").write_text(
+            "[General]\nConfigVersion=1\n\n[Desktop Entry]\nDefaultProfile=Profile 1.profile\n"
+        )
+        (data / "konsole" / "MaterialYou.colorscheme").write_text("[General]\nPink=1\n")
+        (data / "color-schemes" / "MaterialYouDark.colors").write_text("[General]\nPink=1\n")
+
+        assert mgr.restore()
+
+        assert (cfg / "kdeglobals").read_text() == "[General]\nColorScheme=Nordic\n"
+        assert (cfg / "konsolerc").read_text() == "[General]\nConfigVersion=1\n"
+        assert not (data / "konsole" / "MaterialYou.colorscheme").exists()
+        assert not (data / "color-schemes" / "MaterialYouDark.colors").exists()
+        assert (data / "color-schemes" / "Nordic.colors").is_file()
+        assert list(workspace["baseline_dir"].iterdir()) == []
+
+    def test_guarded_runtime_snapshot_skips_unchanged_files(self, workspace):
+        """Unmodified guarded files are left completely untouched (same inode) on restore."""
+        cfg = workspace["config_dir"]
+        data = workspace["data_home"]
+        (cfg / "plasmashellrc").write_text("[Plasma]\npanel=1\n")
+        kdeglobals = cfg / "kdeglobals"
+        kdeglobals.write_text("[General]\nColorScheme=Nordic\n")
+        orig_ino = kdeglobals.stat().st_ino
+
+        rice = workspace["rices_dir"] / "niri-clean"
+        (rice / ".config" / "niri").mkdir(parents=True)
+        (rice / ".config" / "niri" / "config.kdl").write_text("// niri\n")
+
+        mgr = _make_manager(workspace)
+        assert mgr.apply("niri-clean", no_reload=True)
+        assert mgr.restore()
+
+        assert kdeglobals.stat().st_ino == orig_ino
         assert list(workspace["baseline_dir"].iterdir()) == []

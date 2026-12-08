@@ -91,6 +91,11 @@ SHARED_DE_CONFIGS: frozenset[str] = frozenset({
     "dconf",
 })
 
+# Paths monitored for external runtime color/theme mutations (e.g. matugen /
+# kde-material-you-colors) when applying a tiling WM rice on a KDE Plasma system.
+GUARDED_CONFIG_FILES: tuple[str, ...] = ("kdeglobals", "konsolerc")
+GUARDED_DATA_DIRS: tuple[str, ...] = ("konsole", "color-schemes")
+
 
 def ensure_dirs() -> None:
     """Create all required KOME directories if they don't exist."""

@@ -90,6 +90,11 @@ def _cmd_status(manager: RiceManager, _args: argparse.Namespace) -> int:
                 "Protected shared DE entries (skipped): "
                 + ", ".join(status["excluded_entries"])
             )
+        if status.get("guarded_count"):
+            logger.info(
+                f"Guarded DE theme paths: {status['guarded_count']} "
+                "(auto-reverted on restore)"
+            )
     else:
         logger.info("No rice is currently active.")
 

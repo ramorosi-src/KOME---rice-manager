@@ -27,39 +27,39 @@
 
 ## What is KOME?
 
-**KOME** (米) is a lightweight CLI tool that lets you switch between Linux desktop customizations (*rices*) instantly using symbolic links.
+**KOME** (米) is a lightweight CLI tool that lets you switch between Linux desktop customizations (*rices*) cleanly using symbolic links.
 
-Instead of copying and overwriting your dotfiles — risking data loss and leaving orphan configs behind — KOME creates symlinks from `~/.config/` to a centralized rice directory. Switching themes is instant, safe, and fully reversible.
+Instead of copying dotfiles over your `~/.config/` and losing track of your original settings, KOME links only the configs belonging to the active rice. Everything else in your system — audio profiles, browser data, and unrelated app settings — stays completely untouched, and switching back is instant and reversible.
 
 ### Why symlinks?
 
 | Approach | Risk | Cleanup |
 |---|---|---|
 | Copy & overwrite | Destroys original configs | Manual |
-| **Symlinks (KOME)** | **Zero — originals untouched** | **Automatic** |
+| **Symlinks (KOME)** | **Minimal — originals safely stored** | **Automatic** |
 
 ## Features
 
-- **🔗 Symlink-based** — No files are copied or destroyed
-- **🩹 Surgical transactional baseline** — Only the exact entries a rice touches are backed up and restored (unrelated `~/.config/` files like audio or browser configs are never overwritten)
-- **🛡️ Atomic-save rescue** — If a desktop environment (like KDE `KConfig`) replaces a symlink with a real file, KOME rescues it to `rescued/` and cleanly restores your original
-- **🧱 DE / WM isolation** — Automatically protects shared KDE/GTK configs when testing tiling WM rices (`niri`, `hyprland`, `sway`) unless `--include-shared` is passed
-- **🔍 Smart dependency diagnostics** — Checks `deps.txt` and startup commands (`config.kdl`, `hyprland.conf`, `reload.sh`) and tells you what is missing and how to fix it
-- **🧪 Dry-run preview** — Simulate `apply` and `restore` with `--dry-run` before touching disk
-- **🔄 Hot reload** — Each rice can include a `reload.sh` to restart WM, bars, etc. (with session compatibility checks)
-- **🗺️ Extra mappings** — Support files outside `~/.config/` (`.Xresources`, `.bashrc`, etc.)
-- **📁 Archive import** — Add rices from `.zip` or `.tar.gz` files
-- **📸 Manual snapshots** — Create standalone `.tar.gz` backups on demand with `kome snapshot`
-- **📊 Status & integrity** — Verify your symlinks haven't been broken or replaced
+- **🔗 Symlink-based switching** — Config files live in your rice library and are linked into `~/.config/`
+- **🩹 Per-rice backups** — Only the exact files/folders a rice replaces are backed up and restored; everything else in `~/.config/` stays untouched
+- **🧱 Desktop environment protection** — Automatically protects shared KDE/GTK configs (and reverts runtime color overrides on `restore`) when testing tiling WM rices like Niri or Hyprland
+- **🛡️ Safe conflict handling** — If an app overwrites a symlink during a session, KOME rescues the modified file before restoring your original
+- **🔍 Dependency checks with fixes** — Inspects `deps.txt` and startup commands (`config.kdl`, `hyprland.conf`, `reload.sh`) and tells you what is missing and how to resolve it
+- **🧪 Dry-run preview** — Simulate `apply` and `restore` with `--dry-run` before modifying any files
+- **🔄 Hot reload** — Optional `reload.sh` per rice (with session checks so a tiling WM script won't crash an active KDE/GNOME session)
+- **🗺️ Extra mappings** — Link files outside `~/.config/` (`.Xresources`, `.bashrc`, wallpapers, etc.) via `mapping.json`
+- **📁 Archive import** — Import rices directly from folders, `.zip`, `.tar.gz`, or `.tar`
+- **📸 Manual snapshots** — Take standalone `.tar.gz` backups of `~/.config/` on demand with `kome snapshot`
+- **📊 Status & integrity** — Check active symlinks and verify none were broken or overwritten
 
 ## Installation
 
 ```bash
-# Clone the repo
-git clone https://github.com/agusdev/kome.git
-cd kome
+# Clone the repository
+git clone https://github.com/agusking420/KOME---rice-manager.git
+cd KOME---rice-manager
 
-# Create a venv and install
+# Create a virtual environment and install
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
@@ -70,28 +70,27 @@ kome --version
 
 ## Guide: Your First Rice
 
-This walkthrough takes you from zero to a working rice in 5 minutes.
+This walkthrough takes you from zero to a working rice in a few minutes.
 
 ### Step 1: Get a rice
 
-Download a rice from GitHub, r/unixporn, or create your own. For example:
+Download a rice from GitHub, r/unixporn, or assemble your own:
 
 ```bash
 git clone https://github.com/someone/hyprland-catppuccin.git ~/Downloads/hyprland-catppuccin
 ```
 
-### Step 2: Make sure it has the right structure
+### Step 2: Check the directory structure
 
-KOME expects a `.config/` directory inside the rice that mirrors your `~/.config/`. If the repo you downloaded doesn't have this structure, reorganize it:
+KOME expects a `.config/` directory inside the rice that mirrors `~/.config/`. If a downloaded repo puts folders directly at the root, organize them under `.config/`:
 
 ```bash
 cd ~/Downloads/hyprland-catppuccin
 
-# Create the .config/ mirror structure
 mkdir -p .config
-mv hyprland/ .config/hyprland/
-mv waybar/   .config/waybar/
-mv kitty/    .config/kitty/
+mv hypr/   .config/hypr/
+mv waybar/ .config/waybar/
+mv kitty/  .config/kitty/
 ```
 
 The final structure should look like this:
@@ -99,33 +98,35 @@ The final structure should look like this:
 ```
 hyprland-catppuccin/
 ├── .config/
-│   ├── hyprland/
+│   ├── hypr/
 │   │   └── hyprland.conf
 │   ├── waybar/
 │   │   ├── config.jsonc
 │   │   └── style.css
 │   └── kitty/
 │       └── kitty.conf
-├── reload.sh          ← optional but recommended
-└── deps.txt           ← optional but recommended
+├── reload.sh          ← optional
+└── deps.txt           ← optional
 ```
 
 ### Step 3: Add a reload script (optional)
 
-Create a `reload.sh` so KOME can restart your processes automatically:
+Create a `reload.sh` so KOME can restart bars or shells when switching rices inside a compatible session:
 
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
 killall -q waybar dunst
-sleep 0.5
-waybar &
-dunst &
+sleep 0.4
+setsid -f waybar >/dev/null 2>&1 </dev/null
+setsid -f dunst  >/dev/null 2>&1 </dev/null
 hyprctl reload
 ```
 
-### Step 4: Add a deps file (optional)
+> Use `setsid -f ... >/dev/null 2>&1 </dev/null` for background apps so `reload.sh` returns immediately instead of timing out.
 
-Create `deps.txt` listing the programs your rice needs:
+### Step 4: Add a `deps.txt` file (optional)
+
+List the programs your rice requires, one per line:
 
 ```
 hyprland
@@ -134,7 +135,7 @@ kitty
 dunst
 ```
 
-KOME will warn you if any of these are missing before applying.
+KOME also scans startup directives in Niri (`.kdl`), Hyprland (`.conf`), i3/Sway configs, and `reload.sh` automatically, even if `deps.txt` is omitted.
 
 ### Step 5: Import it into KOME
 
@@ -142,30 +143,35 @@ KOME will warn you if any of these are missing before applying.
 kome add ~/Downloads/hyprland-catppuccin
 ```
 
-This copies the rice into `~/.local/share/kome/rices/`.
+This copies the rice into `~/.local/share/kome/rices/`. You can also pass a `.zip` or `.tar.gz` archive directly.
 
-### Step 6: Apply it
+### Step 6: Preview and apply
 
 ```bash
+# Optional: preview every link and check without changing any files
+kome apply hyprland-catppuccin --dry-run
+
+# Apply the rice
 kome apply hyprland-catppuccin
 ```
 
-That's it. KOME will:
-1. Back up your current `~/.config/` (first time only)
-2. Check your dependencies
-3. Create symlinks from `~/.config/` → the rice
-4. Run `reload.sh`
+When you run `kome apply`, KOME:
+1. Verifies required programs and prints actionable hints if anything is missing
+2. Protects shared desktop environment files (like `kdeglobals` or `dolphinrc`) if you are applying a tiling WM rice on a KDE Plasma system
+3. Moves conflicting originals (only for the entries the rice touches) into safe storage
+4. Creates symlinks from `~/.config/` to the rice
+5. Runs `reload.sh` if it matches your currently running session
 
 ### Switching and going back
 
 ```bash
-# See what rices you have
+# List available rices
 kome list
 
-# Switch to a different rice
+# Switch directly to another rice (no need to restore manually first)
 kome apply another-rice
 
-# Go back to your original config
+# Revert all rice links and restore your original configuration
 kome restore
 ```
 
@@ -173,22 +179,23 @@ kome restore
 
 | Command | Description |
 |---|---|
-| `kome list` | List all available rices |
-| `kome apply <name>` | Apply a rice (creates symlinks + runs reload) |
-| `kome restore` | Revert active rice symlinks and restore only managed originals |
-| `kome status` | Show active rice and symlink integrity |
+| `kome list` | List all available rices and any missing dependencies |
+| `kome apply <name>` | Apply a rice (creates symlinks and runs `reload.sh`) |
+| `kome restore` | Remove active rice links and restore your original files |
+| `kome status` | Show active rice, protected paths, and symlink health |
 | `kome snapshot [create\|list]` | Create or list manual `.tar.gz` backups of `~/.config/` |
-| `kome add <path>` | Import a rice from directory or archive |
-| `kome remove <name>` | Remove a rice from the library |
+| `kome add <path>` | Import a rice from a directory or archive |
+| `kome remove <name>` | Remove an inactive rice from the library |
 
 ### Flags
 
 | Flag | Command | Description |
 |---|---|---|
-| `--force`, `-f` | `apply` | Skip dependency checks, reapply even if active |
-| `--no-reload` | `apply` | Don't run `reload.sh` after applying |
-| `--include-shared` | `apply` | Also link shared DE/KDE/GTK files when applying a tiling WM rice |
-| `--dry-run`, `-n` | `apply`, `restore` | Preview every action and protection without modifying files |
+| `--dry-run`, `-n` | `apply`, `restore` | Preview every action and protection without touching disk |
+| `--force`, `-f` | `apply` | Bypass missing dependency checks or reapply the active rice |
+| `--no-reload` | `apply` | Create symlinks without running `reload.sh` |
+| `--include-shared` | `apply` | Allow a tiling WM rice to also link shared KDE/GTK configs |
+| `--label`, `-l` | `snapshot create` | Append a custom label to the snapshot archive name |
 
 ### Aliases
 
@@ -196,43 +203,26 @@ kome restore
 - `kome switch` → `kome apply`
 - `kome rm` → `kome remove`
 
-## Rice Structure
-
-A rice is a directory with this structure:
+## Rice Structure Reference
 
 ```
 my-rice/
-├── .config/              # [REQUIRED*] Mirror of ~/.config/
-│   ├── hyprland/
+├── .config/              # [REQUIRED*] Mirrors ~/.config/
+│   ├── niri/
 │   ├── waybar/
-│   ├── kitty/
 │   └── ...
-├── reload.sh             # [OPTIONAL] Script to restart processes
-├── deps.txt              # [OPTIONAL] Required programs (one per line)
+├── reload.sh             # [OPTIONAL] Script to restart session components
+├── deps.txt              # [OPTIONAL] Required commands (one per line, # comments allowed)
 ├── mapping.json          # [OPTIONAL] Extra links outside ~/.config/
-├── preview.jpg           # [OPTIONAL] Screenshot of the rice
-└── README.md             # [OPTIONAL] Documentation
+├── preview.jpg           # [OPTIONAL] Rice screenshot
+└── README.md             # [OPTIONAL] Rice documentation
 ```
 
-> *`.config/` is required unless `mapping.json` is present.
-
-### `deps.txt`
-
-List the programs your rice needs, one per line. Comments (`#`) and blank lines are ignored.
-
-```
-hyprland
-waybar
-kitty
-rofi
-dunst
-```
-
-KOME checks these with `which` before applying and warns you about missing ones.
+> *`.config/` is required unless `mapping.json` is present.*
 
 ### `mapping.json`
 
-For files that live outside `~/.config/` (like `~/.Xresources` or `~/.bashrc`):
+Use `mapping.json` for files outside `~/.config/` (such as `~/.Xresources` or `~/.bashrc`):
 
 ```json
 {
@@ -244,41 +234,15 @@ For files that live outside `~/.config/` (like `~/.Xresources` or `~/.bashrc`):
 ```
 
 - `source`: Path relative to the rice directory
-- `target`: Absolute destination path (`~` is expanded)
+- `target`: Destination path (`~` is expanded automatically)
 
-### `reload.sh`
+## Desktop Environment Protection
 
-A bash script that restarts the processes affected by your rice. Example for Hyprland:
+If you use a full desktop environment like **KDE Plasma** and want to experiment with tiling window managers like **Niri** or **Hyprland**:
 
-```bash
-#!/bin/bash
-
-killall -q waybar dunst
-sleep 0.5
-
-waybar &
-dunst &
-
-hyprctl reload
-```
-
-## How It Works
-
-```
-~/.config/i3      →  ~/.local/share/kome/rices/cyber-neon/.config/i3
-~/.config/polybar →  ~/.local/share/kome/rices/cyber-neon/.config/polybar
-~/.config/kitty   →  ~/.local/share/kome/rices/cyber-neon/.config/kitty
-```
-
-When you run `kome apply`, KOME:
-
-1. **Checks dependencies** from `deps.txt` and startup configs (`config.kdl`, `hyprland.conf`, `reload.sh`), printing actionable hints if anything is missing
-2. **Protects shared DE configs** (`kdeglobals`, `dolphinrc`, `konsolerc`, `gtk-*`, etc.) if you apply a tiling WM rice on a KDE Plasma system (unless `--include-shared` is set)
-3. **Reverts any active rice** cleanly back to your baseline
-4. **Moves conflicting originals** (only for entries the rice touches) into `~/.local/share/kome/baseline/<tx_id>/`
-5. **Creates** new symlinks atomically (with automatic rollback if any link fails)
-6. **Records** everything in `state.json`
-7. **Runs** `reload.sh` to restart your environment (if compatible with the active session)
+- **Shared configs stay safe:** Entries like `kdeglobals`, `dolphinrc`, `konsolerc`, `Kvantum`, `gtk-3.0`, `gtk-4.0`, and `xdg-desktop-portal` are skipped automatically unless you pass `--include-shared`.
+- **Runtime theme changes are reverted:** If a shell dynamically modifies Plasma or Konsole theme files while active (for example, wallpaper-driven color scripts), KOME keeps a snapshot while the rice is active and reverts those files automatically on `kome restore`.
+- **Safe reload:** If `reload.sh` targets a different compositor than your running session, KOME skips running it and reminds you to switch sessions at your login manager.
 
 ## File Locations
 
@@ -286,25 +250,21 @@ KOME follows the [XDG Base Directory Specification](https://specifications.freed
 
 | Path | Purpose |
 |---|---|
-| `~/.local/share/kome/rices/` | Rice storage |
-| `~/.local/share/kome/baseline/` | Surgical per-transaction originals |
-| `~/.local/share/kome/rescued/` | Copies of symlinks overwritten externally (e.g. `KConfig`) |
-| `~/.local/share/kome/backups/` | Manual snapshots (`kome snapshot`) |
-| `~/.local/state/kome/state.json` | Active state tracking |
+| `~/.local/share/kome/rices/` | Installed rices |
+| `~/.local/share/kome/baseline/` | Temporary backups of original files replaced by the active rice |
+| `~/.local/share/kome/rescued/` | Copies of links modified externally during a session |
+| `~/.local/share/kome/backups/` | Manual snapshots created with `kome snapshot` |
+| `~/.local/state/kome/state.json` | Active rice and symlink state |
 
 ## Development
 
 ```bash
-# Create venv and install
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 
-# Run tests
+# Run test suite
 pytest -v
-
-# Run a specific test
-pytest tests/test_symlinker.py::TestSymlinker::test_create_links -v
 ```
 
 ## License
