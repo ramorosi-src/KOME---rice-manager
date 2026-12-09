@@ -221,6 +221,12 @@ class RiceManager:
             )
             return False
 
+        if not self.snapshot_mgr.list_snapshots():
+            logger.info(
+                "Tip: No manual snapshot found yet. You can save a backup of ~/.config/ "
+                "anytime with `kome snapshot create`."
+            )
+
         # 3. Revert active rice back to clean user baseline before applying new rice
         if state.active_rice and (state.symlinks or state.backup_files or state.guarded_files):
             header_title = (

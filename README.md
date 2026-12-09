@@ -54,23 +54,49 @@ Instead of copying dotfiles over your `~/.config/` and losing track of your orig
 
 ## Installation
 
+Choose whichever method fits your workflow best:
+
+### Option 1: Quick installer (recommended if you only have Python 3)
+
+Runs completely in user space (no `sudo` required): it sets up an isolated environment in `~/.local/share/kome/venv` and links `kome` into `~/.local/bin/kome`.
+
 ```bash
-# Clone the repository
 git clone https://github.com/agusking420/KOME---rice-manager.git
 cd KOME---rice-manager
-
-# Create a virtual environment and install
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
+./install.sh
 
 # Verify installation
 kome --version
 ```
 
+To uninstall later without deleting your rices or backups:
+
+```bash
+./install.sh --uninstall
+```
+
+> If `~/.local/bin` isn't in your `PATH` yet, the installer prints the exact one-liner to add it.
+
+### Option 2: Install with `pipx`
+
+If you already use [`pipx`](https://pipx.pypa.io/) to manage Python CLI tools, you can install KOME in one command:
+
+```bash
+pipx install git+https://github.com/agusking420/KOME---rice-manager.git
+```
+
+*(Or `pipx install .` from a local clone. Uninstall anytime with `pipx uninstall kome`.)*
+
 ## Guide: Your First Rice
 
-This walkthrough takes you from zero to a working rice in a few minutes.
+> [!NOTE]
+> **Before you start:** KOME manages **configuration files (dotfiles)** — it does not install system packages. Make sure the programs your rice uses (for example `hyprland`, `niri`, `waybar`, `kitty`, `dunst`, or `quickshell`) are already installed on your system. Before applying, KOME checks for missing programs and tells you what needs to be installed.
+
+*(Optional)* For extra peace of mind before trying rices, you can save a standalone manual snapshot of your current `~/.config/`:
+
+```bash
+kome snapshot create --label initial
+```
 
 ### Step 1: Get a rice
 
@@ -80,9 +106,17 @@ Download a rice from GitHub, r/unixporn, or assemble your own:
 git clone https://github.com/someone/hyprland-catppuccin.git ~/Downloads/hyprland-catppuccin
 ```
 
-### Step 2: Check the directory structure
+### Step 2: Check the `.config/` mirror structure
 
-KOME expects a `.config/` directory inside the rice that mirrors `~/.config/`. If a downloaded repo puts folders directly at the root, organize them under `.config/`:
+KOME expects a `.config/` directory inside your rice that **mirrors your real `~/.config/`**. Every file or folder you place inside `my-rice/.config/` gets linked directly into `~/.config/` with the exact same name:
+
+```text
+my-rice/.config/hypr/   ──▶  ~/.config/hypr/
+my-rice/.config/waybar/ ──▶  ~/.config/waybar/
+my-rice/.config/kitty/  ──▶  ~/.config/kitty/
+```
+
+Many repositories on GitHub put folders like `hypr/`, `waybar/`, and `kitty/` at the repository root instead of inside a `.config/` subfolder. If that's the case, move them into `.config/` before importing:
 
 ```bash
 cd ~/Downloads/hyprland-catppuccin
@@ -93,7 +127,7 @@ mv waybar/ .config/waybar/
 mv kitty/  .config/kitty/
 ```
 
-The final structure should look like this:
+The final rice directory should look like this:
 
 ```
 hyprland-catppuccin/

@@ -583,3 +583,21 @@ class TestRiceManagerSafety:
 
         assert kdeglobals.stat().st_ino == orig_ino
         assert list(workspace["baseline_dir"].iterdir()) == []
+
+    def test_snapshot_tip_shown_only_when_no_snapshots_exist(self, workspace, capsys):
+        """`apply` reminds users about `kome snapshot create` until one exists."""
+        rice = workspace["rices_dir"] / "tip-rice"
+        (rice / ".config" / "kitty").mkdir(parents=True)
+        (rice / ".config" / "kitty" / "kitty.conf").write_text("# kitty\n")
+
+        mgr = _make_manager(workspace)
+        assert mgr.apply("tip-rice", dry_run=True)
+        out_first = capsys.readouterr().out
+        assert "kome snapshot create" in out_first
+
+        (workspace["config_dir"] / "sample.conf").write_text("x=1\n")
+        assert mgr.create_snapshot(label="init")
+
+        assert mgr.apply("tip-rice", dry_run=True)
+        out_second = capsys.readouterr().out
+        assert "kome snapshot create" not in out_second
